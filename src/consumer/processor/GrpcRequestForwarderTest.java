@@ -42,6 +42,8 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class GrpcRequestForwarderTest {
 
@@ -232,8 +234,9 @@ public class GrpcRequestForwarderTest {
     consumer.stopAsync();
   }
 
-  @Test
-  public void handleSelfOwnerWithTransitionalLocalGrant(TestInfo testInfo) {
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void handleSelfOwnerWithTransitionalLocalGrant(boolean sameId, TestInfo testInfo) {
     var r = new TestRange();
     var p = new TestWorkProcessor((id, shard, ownership) -> r);
 
@@ -254,10 +257,18 @@ public class GrpcRequestForwarderTest {
     var key5 = Fixtures.newKey(DOMAIN2, "5");
     assertCondition(() -> p.lookup(key5, ALLOCATED_LOADED).isPresent());
 
-    // The cluster map names this consumer as the owner of the shard
+    // Match only the ID or only the location, independently.
+    var local = consumer.getInstance();
+    var owner =
+        Instance.create(
+            sameId ? local.id() : "other-id",
+            sameId ? Location.create("remote", "remote") : local.location(),
+            TS,
+            "owner",
+            "owner-endpoint");
     consumer.sendClusterSnapshot(
         MoreMessages.newAssignment(
-            consumer.getInstance(),
+            owner,
             GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED)));
     assertCondition(() -> consumer.getCluster().lookup(key5).isPresent());
 
@@ -275,6 +286,10 @@ public class GrpcRequestForwarderTest {
 
     // The request is handled by the local grant instead of a gRPC call to this same instance
     assertForwarded(o -> forwarder.forward(key5, key5, o), key5);
+    assertNotForwarded(
+        o ->
+            forwarder.forward(
+                key5, key5, o, new GrantState[] {ALLOCATED_LOADED}, new GrantState[] {REVOKED}));
     assertEquals(0, remoteCalls.get());
 
     consumer.stopAsync();
@@ -426,6 +441,53 @@ public class GrpcRequestForwarderTest {
     consumer.stopAsync();
   }
 
+  @Test
+  public void retriesSelfOwnerUntilRemoteOwnerAppears(TestInfo testInfo) {
+    var processor = new TestWorkProcessor((id, shard, ownership) -> new TestRange());
+    var consumer = TestConsumer.create(testInfo.getDisplayName(), DOMAIN1.service(), processor);
+    consumer.initialize(EXP);
+
+    var key = Fixtures.newKey(DOMAIN2, "5");
+    var grant = GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED);
+    consumer.sendClusterSnapshot(MoreMessages.newAssignment(consumer.getInstance(), grant));
+    assertCondition(() -> consumer.getCluster().lookup(key).isPresent());
+
+    var remoteCalls = new AtomicInteger();
+    var forwarder =
+        new GrpcRequestForwarder<>(
+            consumer,
+            processor,
+            channel -> new TestStub(channel, CallOptions.DEFAULT),
+            (stub, request) -> {
+              remoteCalls.incrementAndGet();
+              return stub.handle(request);
+            },
+            retrier);
+    var response = new TestStreamObserver<QualifiedDomainKey>();
+    var finished = new Gate();
+    var count = clock.getCount();
+    var thread =
+        new Thread(
+            () -> {
+              forwarder.forward(key, key, response);
+              finished.open();
+            });
+    thread.start();
+    assertCondition(() -> clock.getCount() > count + 4);
+    assertEquals(0, remoteCalls.get());
+
+    var remote = remoteInstance("remote");
+    consumer.sendClusterRemove(1, consumer.getInstance().id());
+    consumer.sendClusterAssign(2, MoreMessages.newAssignment(remote, grant));
+    finished.await();
+
+    assertNull(response.exception.get());
+    assertEquals(key, response.result.get());
+    assertTrue(response.completed.get());
+    assertEquals(1, remoteCalls.get());
+    consumer.stopAsync();
+  }
+
   private void assertNotForwarded(Consumer<StreamObserver<QualifiedDomainKey>> action) {
     var resp = new TestStreamObserver<QualifiedDomainKey>();
 
@@ -473,9 +535,10 @@ public class GrpcRequestForwarderTest {
     finished.await();
   }
 
-  /** Returns an instance whose id differs from the test consumer's instance. */
+  /** Returns an instance with a distinct id and location. */
   private static Instance remoteInstance(String name) {
-    return Instance.create("remote-instance-id", Location.LOCAL, TS, name, "remote-endpoint");
+    return Instance.create(
+        "remote-instance-id", Location.create("remote", "remote"), TS, name, "remote-endpoint");
   }
 
   private static class TestWorkProcessor extends LoadingWorkProcessor<TestRange> {

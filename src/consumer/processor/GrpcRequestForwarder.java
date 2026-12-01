@@ -12,7 +12,6 @@ import io.grpc.StatusRuntimeException;
 import io.grpc.stub.AbstractBlockingStub;
 import io.grpc.stub.StreamObserver;
 import java.time.Duration;
-import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import org.slf4j.Logger;
@@ -186,6 +185,7 @@ public class GrpcRequestForwarder<
   }
 
   private boolean isLocalInstance(Instance instance) {
-    return consumer.getInstance().id().equals(instance.id()) || consumer.getInstance().location().equals(instance.location());
+    return consumer.getInstance().id().equals(instance.id())
+        || consumer.getInstance().location().equals(instance.location());
   }
 }
