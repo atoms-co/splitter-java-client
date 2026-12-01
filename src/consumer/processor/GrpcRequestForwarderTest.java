@@ -21,6 +21,8 @@ import co.atoms.splitter.consumer.processor.testing.TestRange;
 import co.atoms.splitter.consumer.testing.TestConsumer;
 import co.atoms.splitter.model.Grant;
 import co.atoms.splitter.model.GrantState;
+import co.atoms.splitter.model.Instance;
+import co.atoms.splitter.model.Location;
 import co.atoms.splitter.model.QualifiedDomainKey;
 import co.atoms.splitter.testing.Fixtures;
 import co.atoms.splitter.testing.Gate;
@@ -35,6 +37,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -144,7 +147,7 @@ public class GrpcRequestForwarderTest {
     consumer.initialize(EXP);
 
     // Send cluster update
-    var instance = Fixtures.newInstance(testInfo.getDisplayName());
+    var instance = remoteInstance(testInfo.getDisplayName());
     var g1 = GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED);
     consumer.sendClusterSnapshot(MoreMessages.newAssignment(instance, g1));
 
@@ -230,6 +233,90 @@ public class GrpcRequestForwarderTest {
   }
 
   @Test
+  public void handleSelfOwnerWithTransitionalLocalGrant(TestInfo testInfo) {
+    var r = new TestRange();
+    var p = new TestWorkProcessor((id, shard, ownership) -> r);
+
+    var consumer =
+        TestConsumer.create(
+            Fixtures.createClock(), testInfo.getDisplayName(), DOMAIN1.service(), p);
+
+    consumer.initialize(EXP);
+
+    // Assign a grant that is loaded but not yet active, as during a handoff
+    var g1 = Grant.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED, EXP, TS);
+    consumer.assign(g1);
+    consumer.notifyGrant(Grant.create("g1_old", SHARD_D2_GLOBAL_5c, REVOKED_UNLOADED, EXP, TS), g1);
+
+    r.initialize.await();
+    r.initialized.open();
+
+    var key5 = Fixtures.newKey(DOMAIN2, "5");
+    assertCondition(() -> p.lookup(key5, ALLOCATED_LOADED).isPresent());
+
+    // The cluster map names this consumer as the owner of the shard
+    consumer.sendClusterSnapshot(
+        MoreMessages.newAssignment(
+            consumer.getInstance(),
+            GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED)));
+    assertCondition(() -> consumer.getCluster().lookup(key5).isPresent());
+
+    var remoteCalls = new AtomicInteger();
+    var forwarder =
+        new GrpcRequestForwarder<>(
+            consumer,
+            p,
+            managedChannel -> new TestStub(managedChannel, CallOptions.DEFAULT),
+            (stub, request) -> {
+              remoteCalls.incrementAndGet();
+              return stub.handle(request);
+            },
+            retrier);
+
+    // The request is handled by the local grant instead of a gRPC call to this same instance
+    assertForwarded(o -> forwarder.forward(key5, key5, o), key5);
+    assertEquals(0, remoteCalls.get());
+
+    consumer.stopAsync();
+  }
+
+  @Test
+  public void handleSelfOwnerWithoutLocalGrant(TestInfo testInfo) {
+    var p = new TestWorkProcessor((id, shard, ownership) -> new TestRange());
+
+    var consumer = TestConsumer.create(testInfo.getDisplayName(), DOMAIN1.service(), p);
+
+    consumer.initialize(EXP);
+
+    // A stale cluster map names this consumer as the owner, but it holds no local grant
+    consumer.sendClusterSnapshot(
+        MoreMessages.newAssignment(
+            consumer.getInstance(),
+            GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED)));
+
+    var key5 = Fixtures.newKey(DOMAIN2, "5");
+    assertCondition(() -> consumer.getCluster().lookup(key5).isPresent());
+
+    var remoteCalls = new AtomicInteger();
+    var forwarder =
+        new GrpcRequestForwarder<>(
+            consumer,
+            p,
+            managedChannel -> new TestStub(managedChannel, CallOptions.DEFAULT),
+            (stub, request) -> {
+              remoteCalls.incrementAndGet();
+              return stub.handle(request);
+            },
+            retrier);
+
+    // The forwarder must not call itself; it keeps retrying until the owner is re-resolved
+    assertNotForwarded(o -> forwarder.forward(key5, key5, o));
+    assertEquals(0, remoteCalls.get());
+
+    consumer.stopAsync();
+  }
+
+  @Test
   public void handleRemoteWithSharedPeerChannels(TestInfo testInfo) {
     var processor = new TestWorkProcessor((id, shard, ownership) -> new TestRange());
     var consumer =
@@ -237,7 +324,7 @@ public class GrpcRequestForwarderTest {
             Fixtures.createClock(), testInfo.getDisplayName(), DOMAIN1.service(), processor);
     consumer.initialize(EXP);
 
-    var instance = Fixtures.newInstance("remote");
+    var instance = remoteInstance("remote");
     var grant = GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED);
     consumer.sendClusterSnapshot(MoreMessages.newAssignment(instance, grant));
 
@@ -326,7 +413,7 @@ public class GrpcRequestForwarderTest {
     assertCondition(() -> clock.getCount() > count + 4);
 
     // Send cluster update
-    var instance = Fixtures.newInstance(testInfo.getDisplayName());
+    var instance = remoteInstance(testInfo.getDisplayName());
     var g1 = GrantInfo.create("g1", SHARD_D2_GLOBAL_5c, ALLOCATED_LOADED);
     consumer.sendClusterSnapshot(MoreMessages.newAssignment(instance, g1));
 
@@ -384,6 +471,11 @@ public class GrpcRequestForwarderTest {
     assertCondition(() -> clock.getCount() > count + 2 || observer.completed.get());
     clock.advance(Duration.ofSeconds(10));
     finished.await();
+  }
+
+  /** Returns an instance whose id differs from the test consumer's instance. */
+  private static Instance remoteInstance(String name) {
+    return Instance.create("remote-instance-id", Location.LOCAL, TS, name, "remote-endpoint");
   }
 
   private static class TestWorkProcessor extends LoadingWorkProcessor<TestRange> {
