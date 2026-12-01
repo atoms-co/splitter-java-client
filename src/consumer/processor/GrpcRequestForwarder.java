@@ -144,15 +144,7 @@ public class GrpcRequestForwarder<
     }
 
     var owner = consumer.getCluster().lookup(key, remoteLookupStates);
-    if (owner.isPresent() && isLocalInstance(owner.get().consumer())) {
-      // The cluster map names this instance as the owner, but it has no ACTIVE grant for the key,
-      // e.g. while the grant is being allocated or revoked during a handoff. Never forward to
-      // ourselves: a remote call to this instance would come back here and could loop until the
-      // deadline. Treat it as unresolved, so a local grant in a transitional state handles the
-      // request, or the request fails with OUT_OF_RANGE and the retryer re-resolves the owner.
-      owner = Optional.empty();
-    }
-    if (owner.isEmpty()) {
+if (owner.isEmpty() || isLocalInstance(owner.get().consumer())) {
       result = grantManager.lookup(key, localLookupStates);
       if (result.isPresent()) {
         Metrics.recordForwardedRequest(key.domain(), "local", "ok", Location.LOCAL);
@@ -194,6 +186,6 @@ public class GrpcRequestForwarder<
   }
 
   private boolean isLocalInstance(Instance instance) {
-    return consumer.getInstance().id().equals(instance.id());
+    return consumer.getInstance().id().equals(instance.id()) || consumer.getInstance().location().equals(instance.location());
   }
 }
