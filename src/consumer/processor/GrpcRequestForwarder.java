@@ -143,7 +143,7 @@ public class GrpcRequestForwarder<
     }
 
     var owner = consumer.getCluster().lookup(key, remoteLookupStates);
-    if (owner.isEmpty()) {
+    if (owner.isEmpty() || isLocalInstance(owner.get().consumer())) {
       result = grantManager.lookup(key, localLookupStates);
       if (result.isPresent()) {
         Metrics.recordForwardedRequest(key.domain(), "local", "ok", Location.LOCAL);
@@ -182,5 +182,10 @@ public class GrpcRequestForwarder<
           consumer.location());
       respObserver.onError(e);
     }
+  }
+
+  private boolean isLocalInstance(Instance instance) {
+    return consumer.getInstance().id().equals(instance.id())
+        || consumer.getInstance().location().equals(instance.location());
   }
 }

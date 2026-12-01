@@ -44,7 +44,7 @@ import org.slf4j.LoggerFactory;
 public class Consumer extends AbstractService {
 
   /** Version of the client library. Should be kept in sync with Go client version. */
-  public static final String CLIENT_VERSION = "1.2.8";
+  public static final String CLIENT_VERSION = "1.2.9";
 
   private static final Logger LOGGER = LoggerFactory.getLogger(Consumer.class);
 
